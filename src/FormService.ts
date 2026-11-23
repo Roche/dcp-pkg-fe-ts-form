@@ -1,4 +1,4 @@
-import { BehaviorSubject, of, Subscription, Subject, Observable, distinctUntilChanged, map, debounceTime } from "rxjs";
+import { BehaviorSubject, Subscription, Subject, Observable, distinctUntilChanged, debounceTime, skip } from "rxjs";
 import { FormControl } from "./components/FormControl";
 import { FormGroup } from "./components/FormGroup";
 import { FormArray } from "./components/FormArray";
@@ -6,6 +6,7 @@ import { ValidationService } from "./Validation/ValidationService";
 import { ControlService } from "./Services/ControlService";
 import { parsePath } from "./mixins/utilities";
 import { FormOptions } from "./types/FormOptions";
+import type { TranslationFunction } from "./types/FormOptions";
 import type { ValidationErrors } from "./interfaces/IValidatable";
 
 export class FormService<T extends Record<string, any>> {
@@ -19,6 +20,13 @@ export class FormService<T extends Record<string, any>> {
     private transformCallback?: (values: T) => T;
     private submitCallback?: (values: T) => Promise<any>;
     private subscriptionsMap: Map<string, Subscription> = new Map();
+    private autoSubmitSubscription: Subscription;
+    private submissionPromise?: Promise<void>;
+    private pendingSubmission = false;
+    private translationOptions: Pick<FormOptions, "translationPrefix" | "translator">;
+
+    public translateValidation: TranslationFunction = (key, params) =>
+        ValidationService.t(key, params, this.translationOptions);
 
     public valueChangeSubject = new BehaviorSubject<void>(undefined);
 
@@ -30,25 +38,21 @@ export class FormService<T extends Record<string, any>> {
     ) {
         this.initialValues = initialValues;
         this.controlService = new ControlService();
+        this.controlService.parent = this;
         this.shouldAutoSubmit = options?.autoSubmit ?? false;
         this.autoSubmitDebounceTime = options?.debounceTimeMs ?? 500;
         this.transformCallback = options?.transformCallback;
         this.submitCallback = options?.submitCallback;
 
-        if (options?.translationPrefix) {
-            ValidationService.setTranslationPrefix(options.translationPrefix);
-        }
+        this.translationOptions = {
+            translationPrefix: options?.translationPrefix,
+            translator: options?.translator,
+        };
 
-        if (options?.translator) {
-            ValidationService.setTranslator(options.translator);
-        }
-
-        this.valueChangeSubject.pipe(
-            debounceTime(this.autoSubmitDebounceTime),
-            map(() => {
-                return of(this.onControlValueChange());
-            })
-        ).subscribe();
+        this.autoSubmitSubscription = this.valueChangeSubject.pipe(
+            skip(1),
+            debounceTime(this.autoSubmitDebounceTime)
+        ).subscribe(() => this.onControlValueChange());
     }
 
     public setAutoSubmit(enabled: boolean): void {
@@ -57,6 +61,7 @@ export class FormService<T extends Record<string, any>> {
 
     public destroy(): void {
         this.cleanupSubscriptions();
+        this.autoSubmitSubscription.unsubscribe();
         this.valueChangeSubject.complete();
         this.submitEvent.complete();
         this.valid$.complete();
@@ -116,7 +121,8 @@ export class FormService<T extends Record<string, any>> {
         this.subscriptionsMap.set(
             control.getPath(),
             control.value$.pipe(
-                distinctUntilChanged((prev, curr) => prev === curr) // Only emit when value changes
+                distinctUntilChanged((prev, curr) => prev === curr), // Only emit when value changes
+                skip(1)
             ).subscribe(() => this.valueChangeSubject.next())
         );
     }
@@ -142,7 +148,7 @@ export class FormService<T extends Record<string, any>> {
             return;
         }
 
-        this.submit();
+        this.submit().catch(error => console.error("Auto-submit failed:", error));
     }
 
     public cleanupSubscriptions(): void {
@@ -200,7 +206,8 @@ export class FormService<T extends Record<string, any>> {
 
     validate(): ValidationErrors | null {
         const errors = ValidationService.validateForm(
-            this.getAllControlsRecursive()
+            this.getAllControlsRecursive(),
+            this.translateValidation
         );
         this.valid$.next(!errors || Object.keys(errors).length === 0);
         return errors;
@@ -244,7 +251,38 @@ export class FormService<T extends Record<string, any>> {
         return current;
     }
 
-    async submit(): Promise<void> {
+    submit(): Promise<void> {
+        if (this.submissionPromise) {
+            this.pendingSubmission = true;
+            return this.submissionPromise;
+        }
+
+        let resolveSubmission!: () => void;
+        let rejectSubmission!: (error: unknown) => void;
+        const submission = new Promise<void>((resolve, reject) => {
+            resolveSubmission = resolve;
+            rejectSubmission = reject;
+        });
+        this.submissionPromise = submission;
+
+        const run = async () => {
+            try {
+                do {
+                    this.pendingSubmission = false;
+                    await this.submitOnce();
+                } while (this.pendingSubmission);
+                this.submissionPromise = undefined;
+                resolveSubmission();
+            } catch (error) {
+                this.submissionPromise = undefined;
+                rejectSubmission(error);
+            }
+        };
+        void run();
+        return submission;
+    }
+
+    private async submitOnce(): Promise<void> {
         let values = this.getFormValues() as T;
 
         if (this.validate()) {

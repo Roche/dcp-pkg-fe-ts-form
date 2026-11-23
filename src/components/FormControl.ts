@@ -1,8 +1,10 @@
 import { BehaviorSubject, Subject } from "rxjs";
 import { getPath } from "../mixins/utilities";
 import { Validators } from "../Validation/validators";
+import { ValidationService } from "../Validation/ValidationService";
 import { FormParent } from "../types/FormParent";
 import type { IValidatable } from "../interfaces/IValidatable";
+import type { TranslationFunction } from "../types/FormOptions";
 
 export class FormControl<T> implements IValidatable {
     parent?: FormParent<T>; // Add parent reference
@@ -45,18 +47,30 @@ export class FormControl<T> implements IValidatable {
         return this.validators;
     }
 
+    private getValidationTranslator(): TranslationFunction | undefined {
+        let parent = this.parent;
+        while (parent) {
+            if ("translateValidation" in parent) {
+                return parent.translateValidation;
+            }
+            parent = parent.parent;
+        }
+        return undefined;
+    }
+
     validate(): { [key: string]: string } | null {
         let errors: { [key: string]: string } = {};
+        const translate = this.getValidationTranslator();
 
         for (const validator of this.validators) {
-            const error = validator(this.value$.getValue());
+            const error = ValidationService.runValidator(this.value$.getValue(), validator, translate);
             if (error) {
                 errors = { ...errors, ...error };
             }
         }
 
         if (this.required$.getValue()) {
-            const valueProvided = Validators.required(this.value$.getValue());
+            const valueProvided = Validators.required(this.value$.getValue(), translate);
             if (valueProvided) {
                 errors = { ...errors, ...valueProvided };
             }

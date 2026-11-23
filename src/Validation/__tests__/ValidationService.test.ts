@@ -27,6 +27,24 @@ describe('ValidationService', () => {
         validators.forEach(fn => expect(typeof fn).toBe('function'));
     });
 
+    it('rejects inherited rule names while retaining valid rules', () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const validators = ValidationService.parseValidation('constructor|toString|hasOwnProperty|__proto__|required');
+            expect(warn.mock.calls).toEqual([
+                ['Validator "constructor" is not a valid function.'],
+                ['Validator "toString" is not a valid function.'],
+                ['Validator "hasOwnProperty" is not a valid function.'],
+                ['Validator "__proto__" is not a valid function.'],
+            ]);
+            expect(validators).toHaveLength(1);
+            expect(ValidationService.validateControl('valid', validators)).toBeNull();
+            expect(ValidationService.validateControl('', validators)).toEqual({ required: 'form.required' });
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
     it('should validate a value using parsed validators', () => {
         const validators = ValidationService.parseValidation('required|minLength:3');
         // Should fail required

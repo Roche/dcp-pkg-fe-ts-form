@@ -15,7 +15,8 @@ export class ControlService<T extends Record<string, any>> {
     parent?: FormGroup<T> | FormService<T>;
 
     public getPath(name: string, index?: number): string {
-        const path = this.parent ? this.parent.getPath() + '.' : '';
+        const parentPath = this.parent?.getPath();
+        const path = parentPath ? parentPath + '.' : '';
         return index !== undefined ? `${path}${index}.${name}` : `${path}${name}`;
     }
 

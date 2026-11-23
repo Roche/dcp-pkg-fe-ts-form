@@ -13,7 +13,7 @@ export function getPath(instance: { parent?: any; name: string | null; index?: n
     }
     // Only append name if it exists and is not empty
     if (instance.name) {
-        path += `.${instance.name}`;
+        path += `${path ? '.' : ''}${instance.name}`;
     }
     return path;
 }

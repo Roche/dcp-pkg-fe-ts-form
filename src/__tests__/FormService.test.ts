@@ -3,6 +3,7 @@ import { FormControl } from '../components/FormControl';
 import { FormGroup } from '../components/FormGroup';
 import { FormArray } from '../components/FormArray';
 import { ControlService } from '../Services/ControlService';
+import { ValidationService } from '../Validation/ValidationService';
 import { Subscription } from 'rxjs';
 
 describe('FormService', () => {
@@ -156,6 +157,137 @@ describe('FormService', () => {
         control.setValue('Charlie');
     });
 
+    it('auto-submits only after a real debounced value change', () => {
+        jest.useFakeTimers();
+        const submitCallback = jest.fn().mockResolvedValue(undefined);
+        const service = new FormService<any>({}, { autoSubmit: true, debounceTimeMs: 100, submitCallback });
+        const control = new FormControl('name', 'Alice');
+        service.controlService.addControl(control);
+        service.registerSubscription(control);
+
+        try {
+            jest.advanceTimersByTime(200);
+            control.setValue('Alice');
+            jest.advanceTimersByTime(200);
+            expect(submitCallback).not.toHaveBeenCalled();
+
+            control.setValue('Bob');
+            jest.advanceTimersByTime(99);
+            expect(submitCallback).not.toHaveBeenCalled();
+            jest.advanceTimersByTime(1);
+            expect(submitCallback).toHaveBeenCalledTimes(1);
+            expect(submitCallback).toHaveBeenCalledWith({ name: 'Bob' });
+        } finally {
+            service.destroy();
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not flush a pending auto-submit on destroy', () => {
+        jest.useFakeTimers();
+        const submitCallback = jest.fn().mockResolvedValue(undefined);
+        const service = new FormService({}, { autoSubmit: true, debounceTimeMs: 100, submitCallback });
+        try {
+            service.triggerUpdateEvent();
+            service.destroy();
+            jest.runAllTimers();
+            expect(submitCallback).not.toHaveBeenCalled();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('coalesces overlapping manual and automatic submissions using the latest values', async () => {
+        jest.useFakeTimers();
+        let finishFirst!: () => void;
+        const submitCallback = jest.fn()
+            .mockImplementationOnce(() => new Promise<void>(resolve => { finishFirst = resolve; }))
+            .mockResolvedValue(undefined);
+        const service = new FormService<any>({}, { autoSubmit: true, debounceTimeMs: 100, submitCallback });
+        const control = new FormControl('name', 'Alice');
+        service.controlService.addControl(control);
+        service.registerSubscription(control);
+
+        try {
+            const first = service.submit();
+            control.setValue('Bob');
+            jest.advanceTimersByTime(100);
+            control.setValue('Charlie');
+            const second = service.submit();
+            jest.advanceTimersByTime(100);
+            expect(submitCallback).toHaveBeenCalledTimes(1);
+            let completed = false;
+            void second.then(() => { completed = true; });
+            await Promise.resolve();
+            expect(completed).toBe(false);
+
+            finishFirst();
+            await Promise.all([first, second]);
+            expect(submitCallback).toHaveBeenCalledTimes(2);
+            expect(submitCallback).toHaveBeenNthCalledWith(1, { name: 'Alice' });
+            expect(submitCallback).toHaveBeenNthCalledWith(2, { name: 'Charlie' });
+        } finally {
+            service.destroy();
+            jest.useRealTimers();
+        }
+    });
+
+    it('continues with a queued submission after the submit callback fails', async () => {
+        let failFirst!: (error: Error) => void;
+        const submitCallback = jest.fn()
+            .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { failFirst = reject; }))
+            .mockResolvedValue(undefined);
+        const service = new FormService({}, { submitCallback });
+        const statuses: string[] = [];
+        service.onSubmitListener().subscribe(event => statuses.push(event.status));
+        try {
+            const first = service.submit();
+            const second = service.submit();
+            failFirst(new Error('failed'));
+            await Promise.all([first, second]);
+            expect(submitCallback).toHaveBeenCalledTimes(2);
+            expect(statuses).toEqual(['failed', 'submitted']);
+            await service.submit();
+            expect(submitCallback).toHaveBeenCalledTimes(3);
+        } finally {
+            service.destroy();
+        }
+    });
+
+    it('validates the latest values before a queued submission', async () => {
+        let finishFirst!: () => void;
+        const submitCallback = jest.fn(() => new Promise<void>(resolve => { finishFirst = resolve; }));
+        const service = new FormService<any>({}, { submitCallback });
+        const control = new FormControl('name', 'Alice');
+        service.controlService.addControl(control, 'required');
+        const statuses: string[] = [];
+        service.onSubmitListener().subscribe(event => statuses.push(event.status));
+        try {
+            const first = service.submit();
+            control.setValue('');
+            const second = service.submit();
+            finishFirst();
+            await Promise.all([first, second]);
+            expect(submitCallback).toHaveBeenCalledTimes(1);
+            expect(statuses).toEqual(['submitted', 'failed']);
+        } finally {
+            service.destroy();
+        }
+    });
+
+    it('releases the submission guard when transformation throws', async () => {
+        const transformCallback = jest.fn()
+            .mockImplementationOnce(() => { throw new Error('transform failed'); })
+            .mockImplementation(values => values);
+        const service = new FormService({}, { transformCallback });
+        try {
+            await expect(service.submit()).rejects.toThrow('transform failed');
+            await expect(service.submit()).resolves.toBeUndefined();
+        } finally {
+            service.destroy();
+        }
+    });
+
     it('should report invalid state when a control is invalid', () => {
         const control = new FormControl('name', null);
         formService.controlService.addControl(control, 'required');
@@ -164,6 +296,99 @@ describe('FormService', () => {
         expect(errors).toHaveProperty('name');
         expect(errors?.name).toHaveProperty('required');
         expect(formService.valid$.getValue()).toBe(false);
+    });
+
+    it('isolates form translations for direct and nested control validation', () => {
+        const translate = (language: string) => (key: string, params?: Record<string, any>) =>
+            `${language}:${key}${params ? `:${JSON.stringify(params)}` : ''}`;
+        const first = new FormService<any>({}, { translationPrefix: 'first', translator: translate('A') });
+        const second = new FormService<any>({}, { translationPrefix: 'second', translator: translate('B') });
+        const plain = new FormService<any>();
+        const firstControl = new FormControl('name', '', true);
+        const secondControl = new FormControl('name', '');
+        const plainControl = new FormControl('name', '');
+        const group = new FormGroup<any>('group');
+        const nested = new FormControl('short', 'x');
+        const required = new FormControl('required', '', true);
+        group.addControl(nested, 'minLength:3|maxLength:4');
+        group.addControl(required);
+        first.controlService.addControl(firstControl, 'required');
+        first.controlService.addControl(group);
+        second.controlService.addControl(secondControl, 'required');
+        plain.controlService.addControl(plainControl, 'required');
+        const array = new FormArray<any>('items', first, first.controlService);
+        const email = new FormControl('email', 'invalid');
+        array.addControl(email, 'email', 0);
+        first.controlService.addControl(array);
+        try {
+            expect(ValidationService.t('form.required')).toBe('form.required');
+            expect(first.validate()).toEqual({
+                name: { required: 'A:first.form.required' },
+                'group.short': { minLength: 'A:first.form.minLength:{"min":3}' },
+                'items[0].email': { email: 'A:first.form.email' },
+            });
+            expect(second.validate()).toEqual({ name: { required: 'B:second.form.required' } });
+            expect(plain.validate()).toEqual({ name: { required: 'form.required' } });
+            expect(firstControl.validate()).toEqual({ required: 'A:first.form.required' });
+            expect(required.validate()).toEqual({ required: 'A:first.form.required' });
+            nested.setValue('y');
+            expect(nested.errors$.getValue()).toEqual(['A:first.form.minLength:{"min":3}']);
+            nested.setValue('longer');
+            expect(nested.errors$.getValue()).toEqual(['A:first.form.maxLength:{"max":4}']);
+            expect(email.validate()).toEqual({ email: 'A:first.form.email' });
+            expect(secondControl.validate()).toEqual({ required: 'B:second.form.required' });
+            expect(firstControl.getPath()).toBe('name');
+            expect(first.controlService.getPath('name')).toBe('name');
+        } finally {
+            first.destroy();
+            second.destroy();
+            plain.destroy();
+        }
+    });
+
+    it('uses explicit global defaults without changing them when forms specify options', () => {
+        ValidationService.setTranslationPrefix('global');
+        ValidationService.setTranslator(key => `default:${key}`);
+        const configured = new FormService<any>({}, { translationPrefix: '', translator: key => `local:${key}` });
+        const prefixOnly = new FormService<any>({}, { translationPrefix: 'local' });
+        const translatorOnly = new FormService<any>({}, { translator: key => `local:${key}` });
+        const fallback = new FormService<any>();
+        const localControl = new FormControl('name', '');
+        const prefixControl = new FormControl('name', '');
+        const translatorControl = new FormControl('name', '');
+        const fallbackControl = new FormControl('name', '');
+        configured.controlService.addControl(localControl, 'required');
+        prefixOnly.controlService.addControl(prefixControl, 'required');
+        translatorOnly.controlService.addControl(translatorControl, 'required');
+        fallback.controlService.addControl(fallbackControl, 'required');
+        try {
+            expect(localControl.validate()).toEqual({ required: 'local:form.required' });
+            expect(prefixControl.validate()).toEqual({ required: 'default:local.form.required' });
+            expect(translatorControl.validate()).toEqual({ required: 'local:global.form.required' });
+            expect(fallbackControl.validate()).toEqual({ required: 'default:global.form.required' });
+            expect(ValidationService.t('form.required')).toBe('default:global.form.required');
+        } finally {
+            configured.destroy();
+            prefixOnly.destroy();
+            translatorOnly.destroy();
+            fallback.destroy();
+            ValidationService.setTranslationPrefix(undefined);
+            ValidationService.setTranslator(key => key);
+        }
+    });
+
+    it('does not pass the translation context to custom validators', () => {
+        const custom = jest.fn(() => null);
+        const service = new FormService<any>({}, { translator: key => key });
+        const control = new FormControl('name', 'Alice');
+        service.controlService.addControl(control, custom);
+        try {
+            control.validate();
+            service.validate();
+            expect(custom.mock.calls).toEqual([['Alice'], ['Alice']]);
+        } finally {
+            service.destroy();
+        }
     });
 
     it('should update dirty$ and pristine$ when a control value changes', () => {

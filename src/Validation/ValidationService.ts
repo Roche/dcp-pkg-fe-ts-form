@@ -6,6 +6,7 @@ import type { IValidatable, ValidationErrors } from '../interfaces/IValidatable'
 export class ValidationService {
     private static translator: TranslationFunction = (key, params) => key; // fallback
     private static translationPrefix: string | undefined;
+    private static contextualValidators = new WeakMap<Function, (value: any, translate?: TranslationFunction) => any>();
 
     static setTranslator(translator: TranslationFunction) {
         this.translator = translator;
@@ -15,9 +16,10 @@ export class ValidationService {
         this.translationPrefix = prefix;
     }
 
-    static t(key: string, params?: Record<string, any>): string {
-        const fullKey = this.translationPrefix ? `${this.translationPrefix}.${key}` : key;
-        return this.translator(fullKey, params);
+    static t(key: string, params?: Record<string, any>, options?: { translationPrefix?: string; translator?: TranslationFunction }): string {
+        const prefix = options?.translationPrefix ?? this.translationPrefix;
+        const fullKey = prefix ? `${prefix}.${key}` : key;
+        return (options?.translator ?? this.translator)(fullKey, params);
     }
 
     // Parse the validation string and return the corresponding validation functions
@@ -32,22 +34,26 @@ export class ValidationService {
         }
 
         const validationFunctions: Function[] = [];
+        const validators = {
+            required: (value: any, _params: any[], translate?: TranslationFunction) => Validators.required(value, translate),
+            email: (value: any, _params: any[], translate?: TranslationFunction) => Validators.email(value, translate),
+            minLength: (value: any, params: any[], translate?: TranslationFunction) => Validators.minLength(value, params[0], translate),
+            maxLength: (value: any, params: any[], translate?: TranslationFunction) => Validators.maxLength(value, params[0], translate),
+        };
 
         // Split validation rules by `|` and map to validator functions
         const rules = validation.split("|");
         rules.forEach((rule) => {
             const [validatorName, paramString] = rule.split(":");
-            const validator = Validators[validatorName as keyof typeof Validators];
+            const validator = validators[validatorName as keyof typeof validators];
 
             // Ensure the validator is a function before adding it
-            if (typeof validator === "function") {
-                if (paramString) {
-                    // If parameters exist, split them by commas and process them as needed
-                    const params = this.parseParams(paramString);
-                    validationFunctions.push((value: any) => validator(value, ...params as [any])); // Cast params to a tuple
-                } else {
-                    validationFunctions.push(validator);
-                }
+            if (Object.prototype.hasOwnProperty.call(validators, validatorName) && typeof validator === "function") {
+                const params = paramString ? this.parseParams(paramString) : [];
+                const contextualValidator = (value: any, translate?: TranslationFunction) => validator(value, params, translate);
+                const validate = (value: any) => contextualValidator(value);
+                this.contextualValidators.set(validate, contextualValidator);
+                validationFunctions.push(validate);
             } else {
                 console.warn(`Validator "${validatorName}" is not a valid function.`);
             }
@@ -67,9 +73,20 @@ export class ValidationService {
     }
 
     // Validate a single control value against its validators
-    static validateControl(value: any, validators: Function[]): any {
+    static runValidator(value: any, validator: Function, translate?: TranslationFunction): any {
+        const contextualValidator = this.contextualValidators.get(validator);
+        if (contextualValidator) {
+            return contextualValidator(value, translate);
+        }
+        if (validator === Validators.required || validator === Validators.email) {
+            return validator(value, translate);
+        }
+        return validator(value);
+    }
+
+    static validateControl(value: any, validators: Function[], translate?: TranslationFunction): any {
         for (const validator of validators) {
-            const error = validator(value);
+            const error = this.runValidator(value, validator, translate);
             if (error) {
                 return error;  // Return the first validation error
             }
@@ -78,11 +95,11 @@ export class ValidationService {
     }
 
     // Validate the entire form and return errors as a map of control names/paths to error messages
-    static validateForm<T>(controls: { [K in keyof T]: IValidatable }): ValidationErrors | null {
+    static validateForm<T>(controls: { [K in keyof T]: IValidatable }, translate?: TranslationFunction): ValidationErrors | null {
         const errors: ValidationErrors = {};
         Object.keys(controls).forEach((key) => {
             const control = controls[key as keyof T];
-            const error = this.validateControl(control.getValue(), control.getValidators());
+            const error = this.validateControl(control.getValue(), control.getValidators(), translate);
             if (error) {
                 errors[control.getPath()] = error;  // Store error for this control
             }

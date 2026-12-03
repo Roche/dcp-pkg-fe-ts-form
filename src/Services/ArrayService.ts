@@ -19,7 +19,6 @@ export class ArrayService<T> {
     private formService: FormService<T & Record<string, any>>;
     private controlManager: ControlManager<T>;
     private formValueSubscription: any;
-    private skipNextSync = false;
 
     constructor(formService: FormService<T & Record<string, any>>, parent: FormArray<T>, defaults?: Record<string, any>) {
         this.items$ = new BehaviorSubject([] as FormArrayItems<T>);
@@ -89,11 +88,6 @@ export class ArrayService<T> {
     }
 
     private syncRenderedItemsFromControls(): void {
-        if (this.skipNextSync) {
-            this.skipNextSync = false;
-            return;
-        }
-
         const arrayPath = this.parent.getPath();
         const allFormValues = this.formService.getFormValues();
 
@@ -110,16 +104,14 @@ export class ArrayService<T> {
             }
         }
 
-        // Use lighter comparison first - check if it's still an array and same length
         const currentRendered = this.getRenderedItems();
-        if (!Array.isArray(arrayValues) || arrayValues.length !== currentRendered.length) {
-            this.forceRenderedItemsUpdate(Array.isArray(arrayValues) ? arrayValues : []);
-            return;
+        if (Array.isArray(arrayValues) && arrayValues.length < currentRendered.length) {
+            arrayValues = [...arrayValues, ...currentRendered.slice(arrayValues.length)];
         }
 
-        // Only do deep comparison if length matches (most common case during typing)
-        if (!isEqual(currentRendered, arrayValues)) {
-            this.forceRenderedItemsUpdate(arrayValues);
+        const nextRendered = Array.isArray(arrayValues) ? arrayValues : [];
+        if (!isEqual(currentRendered, nextRendered)) {
+            this.forceRenderedItemsUpdate(nextRendered);
         }
     }
 
@@ -163,7 +155,6 @@ export class ArrayService<T> {
     public addItem(defaultValues?: Record<string, any>): void {
         const newItem = defaultValues ?? this.defaults;
         const currentRendered = this.renderedItems$.getValue();
-        this.skipNextSync = true;
         this.forceRenderedItemsUpdate([...currentRendered, newItem]);
     }
 

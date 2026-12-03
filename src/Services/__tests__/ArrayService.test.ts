@@ -88,6 +88,28 @@ describe('ArrayService', () => {
             expect(createFilters(form, registerRow(traces, 0)).getItems()).toEqual(filters);
         });
 
+        it('synchronizes the first edit in a newly added nested row', () => {
+            jest.useFakeTimers();
+            try {
+                const { form, traces } = createTraces([{}]);
+                const array = createFilters(form, registerRow(traces, 0));
+                jest.advanceTimersByTime(10);
+                array.addItem({ column: 'status' });
+                const row = new FormGroup<Filter>();
+                array.addControl(row, undefined, 0);
+                const column = new FormControl('column', 'status');
+                row.addControl(column);
+                form.registerSubscription(column);
+                column.setValue('category');
+                jest.advanceTimersByTime(10);
+
+                expect(array.getItems()).toEqual([{ column: 'category' }]);
+                expect(traces.getItems()).toEqual([{ datasetFilters: [{ column: 'category' }] }]);
+            } finally {
+                jest.useRealTimers();
+            }
+        });
+
         it('resolves intermediate named and unnamed groups', () => {
             const { form, traces } = createTraces();
             traces.addItem({ data: { datasetFilters: filters } });
@@ -162,6 +184,94 @@ describe('ArrayService', () => {
         service.addItem({ person: { firstName: 'Alice', lastName: 'Smith' } });
         expect(service.getRenderedItems().length).toBe(1);
         expect(service.getItems().length).toBe(0);
+    });
+
+    it('synchronizes the first control change after adding an item', () => {
+        jest.useFakeTimers();
+        const { service, formService, parent } = createArrayService();
+        try {
+            jest.advanceTimersByTime(10);
+            parent.addItem({ firstName: 'Alice' });
+            const row = new FormGroup<Person>();
+            parent.addControl(row, undefined, 0);
+            const firstName = new FormControl('firstName', 'Alice');
+            row.addControl(firstName);
+            formService.registerSubscription(firstName);
+
+            firstName.setValue('Bob');
+            jest.advanceTimersByTime(10);
+
+            expect(service.getRenderedItems()).toEqual([{ firstName: 'Bob' }]);
+        } finally {
+            formService.destroy();
+            jest.useRealTimers();
+        }
+    });
+
+    it('synchronizes registered rows without discarding rows awaiting controls', () => {
+        jest.useFakeTimers();
+        const { service, formService, parent } = createArrayService();
+        try {
+            parent.addItem({ firstName: 'Alice' });
+            const row = new FormGroup<Person>();
+            parent.addControl(row, undefined, 0);
+            const firstName = new FormControl('firstName', 'Alice');
+            row.addControl(firstName);
+            formService.registerSubscription(firstName);
+            jest.advanceTimersByTime(10);
+
+            parent.addItem({ firstName: 'Carol' });
+            parent.addItem({ firstName: 'Diana' });
+            firstName.setValue('Bob');
+            jest.advanceTimersByTime(10);
+
+            expect(service.getRenderedItems()).toEqual([
+                { firstName: 'Bob' }, { firstName: 'Carol' }, { firstName: 'Diana' }
+            ]);
+
+            const secondRow = new FormGroup<Person>();
+            parent.addControl(secondRow, undefined, 1);
+            secondRow.addControl(new FormControl('firstName', 'Carol'));
+            const thirdRow = new FormGroup<Person>();
+            parent.addControl(thirdRow, undefined, 2);
+            const thirdName = new FormControl('firstName', 'Diana');
+            thirdRow.addControl(thirdName);
+            formService.registerSubscription(thirdName);
+            thirdName.setValue('Eve');
+            jest.advanceTimersByTime(10);
+
+            expect(service.getRenderedItems()).toEqual([
+                { firstName: 'Bob' }, { firstName: 'Carol' }, { firstName: 'Eve' }
+            ]);
+        } finally {
+            formService.destroy();
+            jest.useRealTimers();
+        }
+    });
+
+    it('keeps reordered and removed rows synchronized after the debounce', () => {
+        jest.useFakeTimers();
+        const { service, formService, parent } = createArrayService();
+        try {
+            for (const [index, firstName] of ['Alice', 'Bob'].entries()) {
+                parent.addItem({ firstName });
+                const row = new FormGroup<Person>();
+                parent.addControl(row, undefined, index);
+                row.addControl(new FormControl('firstName', firstName));
+            }
+            jest.advanceTimersByTime(10);
+
+            service.reorder(1, 0);
+            jest.advanceTimersByTime(10);
+            expect(service.getRenderedItems()).toEqual([{ firstName: 'Bob' }, { firstName: 'Alice' }]);
+
+            service.removeItem(0);
+            jest.advanceTimersByTime(10);
+            expect(service.getRenderedItems()).toEqual([{ firstName: 'Alice' }]);
+        } finally {
+            formService.destroy();
+            jest.useRealTimers();
+        }
     });
 
     it('addItem adds a data row and updates renderedItems', () => {
